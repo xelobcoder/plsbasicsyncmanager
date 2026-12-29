@@ -318,20 +318,76 @@ func extractResultStatus(raw json.RawMessage) string {
 }
 
 func loadDashboardData(db *gorm.DB, c *fiber.Ctx, user *AdminUser) PageData {
-	var facilities []Facility
-	_ = db.Order("id DESC").Find(&facilities).Error
-	views := make([]FacilityView, 0, len(facilities))
-	active := 0
-	var totalRecords int64
-	for _, f := range facilities {
-		if f.Active {
-			active++
-		}
-		var count int64
-		db.Model(&SyncedRecord{}).Where("facility_id = ?", f.FacilityID).Count(&count)
-		totalRecords += count
-		views = append(views, FacilityView{Facility: f, RecordCount: count})
+	// Parse pagination & filter query parameters for clients list.
+	page := c.QueryInt("page", 1)
+	if page < 1 {
+		page = 1
 	}
+	limit := c.QueryInt("limit", 20)
+	if limit < 1 || limit > 100 {
+		limit = 20
+	}
+	queryText := strings.TrimSpace(c.Query("q"))
+	statusFilter := strings.ToLower(strings.TrimSpace(c.Query("status", "all")))
+	if statusFilter != "active" && statusFilter != "inactive" {
+		statusFilter = "all"
+	}
+
+	var totalClients, activeClients, totalRecords int64
+	db.Model(&Facility{}).Count(&totalClients)
+	db.Model(&Facility{}).Where("active = ?", true).Count(&activeClients)
+	db.Model(&SyncedRecord{}).Count(&totalRecords)
+
+	q := db.Model(&Facility{})
+	if queryText != "" {
+		like := "%" + strings.ToLower(queryText) + "%"
+		q = q.Where("LOWER(facility_id) LIKE ? OR LOWER(name) LIKE ?", like, like)
+	}
+	if statusFilter == "active" {
+		q = q.Where("active = ?", true)
+	} else if statusFilter == "inactive" {
+		q = q.Where("active = ?", false)
+	}
+
+	var filteredTotal int64
+	q.Count(&filteredTotal)
+	totalPages := int((filteredTotal + int64(limit) - 1) / int64(limit))
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+
+	var facilities []Facility
+	_ = q.Order("id DESC").Offset((page - 1) * limit).Limit(limit).Find(&facilities).Error
+
+	// Fetch record counts for the current page in ONE grouped query (no N+1).
+	counts := make(map[string]int64, len(facilities))
+	if len(facilities) > 0 {
+		ids := make([]string, 0, len(facilities))
+		for _, f := range facilities {
+			ids = append(ids, f.FacilityID)
+		}
+		var grouped []struct {
+			FacilityID string `gorm:"column:facility_id"`
+			Cnt        int64  `gorm:"column:cnt"`
+		}
+		db.Model(&SyncedRecord{}).
+			Select("facility_id, COUNT(*) as cnt").
+			Where("facility_id IN ?", ids).
+			Group("facility_id").
+			Scan(&grouped)
+		for _, g := range grouped {
+			counts[g.FacilityID] = g.Cnt
+		}
+	}
+
+	views := make([]FacilityView, 0, len(facilities))
+	for _, f := range facilities {
+		views = append(views, FacilityView{Facility: f, RecordCount: counts[f.FacilityID]})
+	}
+
 	var setting ManagerSetting
 	_ = db.First(&setting, 1).Error
 	username := defaultAdminUser
@@ -339,13 +395,19 @@ func loadDashboardData(db *gorm.DB, c *fiber.Ctx, user *AdminUser) PageData {
 		username = user.Username
 	}
 	return PageData{
-		Username:       username,
-		AdminKeyPrefix: setting.AdminKeyPref,
-		TotalClients:   len(views),
-		ActiveClients:  active,
-		TotalRecords:   totalRecords,
-		Facilities:     views,
-		ServerOrigin:   c.BaseURL(),
+		Username:         username,
+		AdminKeyPrefix:   setting.AdminKeyPref,
+		TotalClients:     totalClients,
+		ActiveClients:    activeClients,
+		TotalRecords:     totalRecords,
+		Facilities:       views,
+		ClientPage:       page,
+		ClientLimit:      limit,
+		ClientTotal:      filteredTotal,
+		ClientTotalPages: totalPages,
+		ClientQuery:      queryText,
+		ClientStatus:     statusFilter,
+		ServerOrigin:     c.BaseURL(),
 	}
 }
 
@@ -609,14 +671,47 @@ func buildApp(db *gorm.DB, envAdminKey string) *fiber.App {
 		user := c.Locals("adminUser").(*AdminUser)
 		facilityID := strings.TrimSpace(c.Params("facilityId"))
 		var fac Facility
-		if err := db.Where("facility_id = ?", facilityID).First(&fac).Error; err != nil {
+		if err := db.Where("LOWER(facility_id) = LOWER(?)", facilityID).First(&fac).Error; err != nil {
 			return c.Redirect("/")
 		}
+		recPage := c.QueryInt("page", 1)
+		if recPage < 1 {
+			recPage = 1
+		}
+		recLimit := c.QueryInt("limit", 25)
+		if recLimit < 1 || recLimit > 100 {
+			recLimit = 25
+		}
+		entityType := strings.TrimSpace(c.Query("entityType"))
+
+		rq := db.Model(&SyncedRecord{}).Where("facility_id = ?", fac.FacilityID)
+		if entityType != "" {
+			rq = rq.Where("entity_type = ?", entityType)
+		}
+		var recTotal int64
+		rq.Count(&recTotal)
+		recTotalPages := int((recTotal + int64(recLimit) - 1) / int64(recLimit))
+		if recTotalPages < 1 {
+			recTotalPages = 1
+		}
+		if recPage > recTotalPages {
+			recPage = recTotalPages
+		}
 		var records []SyncedRecord
-		_ = db.Where("facility_id = ?", facilityID).Order("change_seq DESC").Limit(100).Find(&records).Error
+		_ = rq.Order("change_seq DESC").Offset((recPage - 1) * recLimit).Limit(recLimit).Find(&records).Error
+
+		var entityTypes []string
+		db.Model(&SyncedRecord{}).Where("facility_id = ?", fac.FacilityID).Distinct("entity_type").Order("entity_type ASC").Pluck("entity_type", &entityTypes)
+
 		data := loadDashboardData(db, c, user)
 		data.SelectedFac = &fac
 		data.Records = records
+		data.RecordPage = recPage
+		data.RecordLimit = recLimit
+		data.RecordTotal = recTotal
+		data.RecordTotalPages = recTotalPages
+		data.RecordEntityType = entityType
+		data.EntityTypes = entityTypes
 		return sendHTML(c, fiber.StatusOK, data, "dashboard")
 	})
 
@@ -681,9 +776,29 @@ func buildApp(db *gorm.DB, envAdminKey string) *fiber.App {
 	})
 
 	admin.Get("/facilities", func(c *fiber.Ctx) error {
+		page := c.QueryInt("page", 1)
+		if page < 1 {
+			page = 1
+		}
+		limit := c.QueryInt("limit", 50)
+		if limit < 1 || limit > 200 {
+			limit = 50
+		}
+		var total int64
+		db.Model(&Facility{}).Count(&total)
 		var facilities []Facility
-		_ = db.Order("id DESC").Find(&facilities).Error
-		return c.JSON(fiber.Map{"data": facilities})
+		_ = db.Order("id DESC").Offset((page - 1) * limit).Limit(limit).Find(&facilities).Error
+		totalPages := int((total + int64(limit) - 1) / int64(limit))
+		if totalPages < 1 {
+			totalPages = 1
+		}
+		return c.JSON(fiber.Map{
+			"data":       facilities,
+			"total":      total,
+			"page":       page,
+			"limit":      limit,
+			"totalPages": totalPages,
+		})
 	})
 
 	// --- Device Sync API ---

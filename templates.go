@@ -11,21 +11,33 @@ type FacilityView struct {
 }
 
 type PageData struct {
-	Error          string
-	Notice         string
-	Username       string
-	CreatedKey     string
-	CreatedLabel   string
-	CreatedID      string
-	CreatedName    string
-	AdminKeyPrefix string
-	TotalClients   int
-	ActiveClients  int
-	TotalRecords   int64
-	Facilities     []FacilityView
-	SelectedFac    *Facility
-	Records        []SyncedRecord
-	ServerOrigin   string
+	Error            string
+	Notice           string
+	Username         string
+	CreatedKey       string
+	CreatedLabel     string
+	CreatedID        string
+	CreatedName      string
+	AdminKeyPrefix   string
+	TotalClients     int64
+	ActiveClients    int64
+	TotalRecords     int64
+	Facilities       []FacilityView
+	ClientPage       int
+	ClientLimit      int
+	ClientTotal      int64
+	ClientTotalPages int
+	ClientQuery      string
+	ClientStatus     string
+	SelectedFac      *Facility
+	Records          []SyncedRecord
+	RecordPage       int
+	RecordLimit      int
+	RecordTotal      int64
+	RecordTotalPages int
+	RecordEntityType string
+	EntityTypes      []string
+	ServerOrigin     string
 }
 
 var funcMap = template.FuncMap{
@@ -41,6 +53,8 @@ var funcMap = template.FuncMap{
 		}
 		return t.Local().Format("2006-01-02 15:04")
 	},
+	"add": func(a, b int) int { return a + b },
+	"sub": func(a, b int) int { return a - b },
 }
 
 var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
@@ -428,6 +442,21 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(funcMap).Parse
       max-height: 180px;
     }
 
+    .pagination {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: .83rem;
+      color: var(--muted);
+    }
+    .page-btns { display: flex; align-items: center; gap: 6px; }
+    .btn.disabled { opacity: .45; pointer-events: none; }
+
     #toast {
       position: fixed;
       bottom: 18px;
@@ -620,18 +649,26 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(funcMap).Parse
 
     <section class="panel">
       <div class="panel-head">
-        <h2>Registered Clients ({{.TotalClients}})</h2>
+        <h2>Registered Clients ({{.ClientTotal}})</h2>
+        <span class="muted">Page {{.ClientPage}} of {{.ClientTotalPages}}</span>
       </div>
-      {{if .Facilities}}
-      <div class="toolbar">
-        <input id="client-search" type="search" placeholder="Search by organization or Facility ID..." oninput="filterClients()">
-        <select id="client-status-filter" onchange="filterClients()">
-          <option value="all">All statuses</option>
-          <option value="active">Active only</option>
-          <option value="inactive">Inactive only</option>
+      <form method="get" action="/" class="toolbar">
+        <input name="q" type="search" value="{{.ClientQuery}}" placeholder="Search by organization or Facility ID...">
+        <select name="status">
+          <option value="all" {{if eq .ClientStatus "all"}}selected{{end}}>All statuses</option>
+          <option value="active" {{if eq .ClientStatus "active"}}selected{{end}}>Active only</option>
+          <option value="inactive" {{if eq .ClientStatus "inactive"}}selected{{end}}>Inactive only</option>
         </select>
-      </div>
-      {{end}}
+        <select name="limit" style="max-width:120px;">
+          <option value="10" {{if eq .ClientLimit 10}}selected{{end}}>10 / page</option>
+          <option value="20" {{if eq .ClientLimit 20}}selected{{end}}>20 / page</option>
+          <option value="50" {{if eq .ClientLimit 50}}selected{{end}}>50 / page</option>
+        </select>
+        <button type="submit" class="btn btn-outline btn-sm">Apply</button>
+        {{if or .ClientQuery (ne .ClientStatus "all")}}
+          <a href="/" class="btn btn-outline btn-sm">Reset</a>
+        {{end}}
+      </form>
       <div style="overflow-x:auto;">
         <table class="resp-table" id="clients-table">
           <thead>
@@ -648,10 +685,10 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(funcMap).Parse
           </thead>
           <tbody>
             {{if not .Facilities}}
-              <tr><td colspan="8" style="text-align:center;color:#64748b;padding:28px;">No client organizations onboarded yet. Add your first client above.</td></tr>
+              <tr><td colspan="8" style="text-align:center;color:#64748b;padding:28px;">No matching client organizations found.</td></tr>
             {{end}}
             {{range .Facilities}}
-              <tr data-search="{{.FacilityID}} {{.Name}}" data-status="{{if .Active}}active{{else}}inactive{{end}}">
+              <tr>
                 <td data-label="Facility ID">
                   <span><code>{{.FacilityID}}</code><button type="button" class="copy-inline" onclick="copyText('{{.FacilityID}}', this)">Copy</button></span>
                 </td>
@@ -683,6 +720,15 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(funcMap).Parse
           </tbody>
         </table>
       </div>
+      {{if gt .ClientTotalPages 1}}
+      <div class="pagination">
+        <span>Showing page <strong>{{.ClientPage}}</strong> of <strong>{{.ClientTotalPages}}</strong> ({{.ClientTotal}} total)</span>
+        <div class="page-btns">
+          <a class="btn btn-outline btn-sm {{if le .ClientPage 1}}disabled{{end}}" href="/?page={{sub .ClientPage 1}}&limit={{.ClientLimit}}&q={{.ClientQuery}}&status={{.ClientStatus}}">Previous</a>
+          <a class="btn btn-outline btn-sm {{if ge .ClientPage .ClientTotalPages}}disabled{{end}}" href="/?page={{add .ClientPage 1}}&limit={{.ClientLimit}}&q={{.ClientQuery}}&status={{.ClientStatus}}">Next</a>
+        </div>
+      </div>
+      {{end}}
     </section>
 
     {{if .SelectedFac}}
@@ -690,10 +736,24 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(funcMap).Parse
         <div class="panel-head">
           <div>
             <h2>Synced Records — {{.SelectedFac.Name}}</h2>
-            <span class="muted">Facility ID: <code>{{.SelectedFac.FacilityID}}</code> &bull; Latest 100 synced changes</span>
+            <span class="muted">Facility ID: <code>{{.SelectedFac.FacilityID}}</code> &bull; {{.RecordTotal}} total record(s)</span>
           </div>
           <a href="/" class="btn btn-outline btn-sm">Close</a>
         </div>
+        <form method="get" action="/clients/{{.SelectedFac.FacilityID}}/records" class="toolbar">
+          <select name="entityType">
+            <option value="">All tables</option>
+            {{range .EntityTypes}}
+              <option value="{{.}}" {{if eq . $.RecordEntityType}}selected{{end}}>{{.}}</option>
+            {{end}}
+          </select>
+          <select name="limit" style="max-width:120px;">
+            <option value="25" {{if eq .RecordLimit 25}}selected{{end}}>25 / page</option>
+            <option value="50" {{if eq .RecordLimit 50}}selected{{end}}>50 / page</option>
+            <option value="100" {{if eq .RecordLimit 100}}selected{{end}}>100 / page</option>
+          </select>
+          <button type="submit" class="btn btn-outline btn-sm">Filter</button>
+        </form>
         <div style="overflow-x:auto;">
           <table class="resp-table">
             <thead>
@@ -701,7 +761,7 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(funcMap).Parse
             </thead>
             <tbody>
               {{if not .Records}}
-                <tr><td colspan="6" style="text-align:center;color:#64748b;padding:22px;">No records synced for this client yet.</td></tr>
+                <tr><td colspan="6" style="text-align:center;color:#64748b;padding:22px;">No records found for this filter.</td></tr>
               {{end}}
               {{range .Records}}
                 <tr>
@@ -716,6 +776,15 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(funcMap).Parse
             </tbody>
           </table>
         </div>
+        {{if gt .RecordTotalPages 1}}
+        <div class="pagination">
+          <span>Showing page <strong>{{.RecordPage}}</strong> of <strong>{{.RecordTotalPages}}</strong> ({{.RecordTotal}} records)</span>
+          <div class="page-btns">
+            <a class="btn btn-outline btn-sm {{if le .RecordPage 1}}disabled{{end}}" href="/clients/{{.SelectedFac.FacilityID}}/records?page={{sub .RecordPage 1}}&limit={{.RecordLimit}}&entityType={{.RecordEntityType}}">Previous</a>
+            <a class="btn btn-outline btn-sm {{if ge .RecordPage .RecordTotalPages}}disabled{{end}}" href="/clients/{{.SelectedFac.FacilityID}}/records?page={{add .RecordPage 1}}&limit={{.RecordLimit}}&entityType={{.RecordEntityType}}">Next</a>
+          </div>
+        </div>
+        {{end}}
       </section>
     {{end}}
 
