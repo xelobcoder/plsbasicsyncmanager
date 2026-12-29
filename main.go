@@ -607,8 +607,8 @@ func buildApp(db *gorm.DB, envAdminKey string) *fiber.App {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Missing X-Facility-ID header"})
 		}
 		var fac Facility
-		if err := db.Where("facility_id = ?", facilityID).First(&fac).Error; err != nil {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Unknown facility ID"})
+		if err := db.Where("LOWER(facility_id) = LOWER(?)", facilityID).First(&fac).Error; err != nil {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fmt.Sprintf("Unknown facility ID: %q", facilityID)})
 		}
 		if !fac.Active {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Facility is deactivated"})
