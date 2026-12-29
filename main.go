@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -88,6 +91,77 @@ func generatePrefixedKey(prefix string) (plaintext, hash, shortPrefix string, er
 func hashToken(key string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(key)))
 	return hex.EncodeToString(sum[:])
+}
+
+func getEncryptionKey(db *gorm.DB) ([]byte, error) {
+	var setting ManagerSetting
+	if err := db.First(&setting, 1).Error; err != nil {
+		return nil, err
+	}
+	if setting.EncryptionKey == "" {
+		raw := make([]byte, 32)
+		if _, err := rand.Read(raw); err != nil {
+			return nil, err
+		}
+		hexKey := hex.EncodeToString(raw)
+		if err := db.Model(&ManagerSetting{}).Where("id = ?", 1).Update("encryption_key", hexKey).Error; err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
+	return hex.DecodeString(setting.EncryptionKey)
+}
+
+func encryptSecret(db *gorm.DB, plaintext string) (string, error) {
+	key, err := getEncryptionKey(db)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	return base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func decryptSecret(db *gorm.DB, encoded string) (string, error) {
+	if encoded == "" {
+		return "", errors.New("key was created before copy support; click Rotate Key once to save a copyable key")
+	}
+	key, err := getEncryptionKey(db)
+	if err != nil {
+		return "", err
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	ns := gcm.NonceSize()
+	if len(raw) < ns {
+		return "", errors.New("invalid encrypted key")
+	}
+	plain, err := gcm.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
 }
 
 func loadDotEnv(path string) {
@@ -449,11 +523,13 @@ func buildApp(db *gorm.DB, envAdminKey string) *fiber.App {
 			data.Error = "Failed to generate API key."
 			return sendHTML(c, fiber.StatusInternalServerError, data, "dashboard")
 		}
+		encKey, _ := encryptSecret(db, plainKey)
 		now := time.Now().UTC()
 		fac := Facility{
 			FacilityID:   facilityID,
 			Name:         name,
 			APIKeyHash:   keyHash,
+			APIKeyEnc:    encKey,
 			APIKeyPrefix: prefix,
 			Active:       true,
 			CreatedAt:    now,
@@ -487,8 +563,10 @@ func buildApp(db *gorm.DB, envAdminKey string) *fiber.App {
 			data.Error = "Failed to rotate API key."
 			return sendHTML(c, fiber.StatusInternalServerError, data, "dashboard")
 		}
+		encKey, _ := encryptSecret(db, plainKey)
 		_ = db.Model(&fac).Updates(map[string]any{
 			"api_key_hash":   keyHash,
+			"api_key_enc":    encKey,
 			"api_key_prefix": prefix,
 			"updated_at":     time.Now().UTC(),
 		}).Error
@@ -512,6 +590,19 @@ func buildApp(db *gorm.DB, envAdminKey string) *fiber.App {
 			"updated_at": time.Now().UTC(),
 		}).Error
 		return c.Redirect("/")
+	})
+
+	app.Get("/clients/:facilityId/api-key", guiAuth, func(c *fiber.Ctx) error {
+		facilityID := strings.TrimSpace(c.Params("facilityId"))
+		var fac Facility
+		if err := db.Where("LOWER(facility_id) = LOWER(?)", facilityID).First(&fac).Error; err != nil {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Client not found"})
+		}
+		plain, err := decryptSecret(db, fac.APIKeyEnc)
+		if err != nil {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(fiber.Map{"apiKey": plain})
 	})
 
 	app.Get("/clients/:facilityId/records", guiAuth, func(c *fiber.Ctx) error {
@@ -571,11 +662,13 @@ func buildApp(db *gorm.DB, envAdminKey string) *fiber.App {
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Unable to generate API key"})
 		}
+		encKey, _ := encryptSecret(db, plainKey)
 		now := time.Now().UTC()
 		fac := Facility{
 			FacilityID:   facilityID,
 			Name:         name,
 			APIKeyHash:   keyHash,
+			APIKeyEnc:    encKey,
 			APIKeyPrefix: prefix,
 			Active:       true,
 			CreatedAt:    now,

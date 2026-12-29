@@ -27,10 +27,11 @@ func (AdminSession) TableName() string {
 }
 
 type ManagerSetting struct {
-	ID           uint      `gorm:"primaryKey;check:id = 1"`
-	AdminKeyHash string    `gorm:"column:admin_key_hash;type:varchar(64);default:''"`
-	AdminKeyPref string    `gorm:"column:admin_key_prefix;type:varchar(24);default:''"`
-	UpdatedAt    time.Time `gorm:"column:updated_at"`
+	ID            uint      `gorm:"primaryKey;check:id = 1"`
+	AdminKeyHash  string    `gorm:"column:admin_key_hash;type:varchar(64);default:''"`
+	AdminKeyPref  string    `gorm:"column:admin_key_prefix;type:varchar(24);default:''"`
+	EncryptionKey string    `gorm:"column:encryption_key;type:varchar(64);default:''"`
+	UpdatedAt     time.Time `gorm:"column:updated_at"`
 }
 
 func (ManagerSetting) TableName() string {
@@ -42,6 +43,7 @@ type Facility struct {
 	FacilityID   string     `json:"facilityId" gorm:"column:facility_id;type:varchar(100);uniqueIndex;not null"`
 	Name         string     `json:"name" gorm:"type:varchar(255);not null"`
 	APIKeyHash   string     `json:"-" gorm:"column:api_key_hash;type:varchar(64);not null"`
+	APIKeyEnc    string     `json:"-" gorm:"column:api_key_enc;type:text;default:''"`
 	APIKeyPrefix string     `json:"apiKeyPrefix" gorm:"column:api_key_prefix;type:varchar(24);not null"`
 	Active       bool       `json:"active" gorm:"default:true"`
 	LastPushAt   *time.Time `json:"lastPushAt" gorm:"column:last_push_at"`
